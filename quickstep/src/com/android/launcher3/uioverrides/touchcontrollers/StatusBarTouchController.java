@@ -25,6 +25,8 @@ import static com.android.launcher3.Utilities.shouldEnableMouseInteractionChange
 import static com.android.launcher3.logging.StatsLogManager.LauncherEvent.LAUNCHER_SWIPE_DOWN_WORKSPACE_NOTISHADE_OPEN;
 
 import android.graphics.PointF;
+import android.os.SystemProperties;
+import android.provider.Settings;
 import android.view.InputDevice;
 import android.view.MotionEvent;
 import android.view.ViewConfiguration;
@@ -32,6 +34,7 @@ import android.view.ViewConfiguration;
 import com.android.launcher3.AbstractFloatingView;
 import com.android.launcher3.BaseActivity;
 import com.android.launcher3.DeviceProfile;
+import com.android.launcher3.Utilities;
 import com.android.launcher3.util.TouchController;
 import com.android.quickstep.SystemUiProxy;
 import com.android.quickstep.util.CachedEventDispatcher;
@@ -65,6 +68,9 @@ public class StatusBarTouchController implements TouchController {
 
     /* If {@code false}, this controller should not handle the input {@link MotionEvent}.*/
     private boolean mCanIntercept;
+    private boolean mRemapForDualShade;
+    private float mDualShadeOffsetX;
+    private float mDualShadeOffsetY;
 
     public StatusBarTouchController(BaseActivity l, Supplier<Boolean> isEnabledCheck) {
         mLauncher = l;
@@ -80,7 +86,15 @@ public class StatusBarTouchController implements TouchController {
     }
 
     private void dispatchTouchEvent(MotionEvent ev) {
-        if (mSystemUiProxy.isActive()) {
+        if (!mSystemUiProxy.isActive()) {
+            return;
+        }
+        if (mRemapForDualShade) {
+            MotionEvent mapped = MotionEvent.obtain(ev);
+            mapped.offsetLocation(mDualShadeOffsetX, mDualShadeOffsetY);
+            mSystemUiProxy.onStatusBarTouchEvent(mapped);
+            mapped.recycle();
+        } else {
             mSystemUiProxy.onStatusBarTouchEvent(ev);
         }
     }
@@ -89,11 +103,30 @@ public class StatusBarTouchController implements TouchController {
     public final boolean onControllerInterceptTouchEvent(MotionEvent ev) {
         int action = ev.getActionMasked();
         if (action == ACTION_DOWN) {
+            mRemapForDualShade = false;
+            mDualShadeOffsetX = 0f;
+            mDualShadeOffsetY = 0f;
             mCanIntercept = canInterceptTouch(ev);
             if (!mCanIntercept) {
                 return false;
             }
             mDownEvent.set(ev.getX(), ev.getY());
+            if (isDualShadeEnabled()) {
+                int width = mLauncher.getDragLayer().getWidth();
+                if (width > 0) {
+                    boolean isRtl = Utilities.isRtl(mLauncher.getResources());
+                    boolean openQuickSettings =
+                            isRtl ? ev.getX() < width / 2f : ev.getX() >= width / 2f;
+                    float targetX = openQuickSettings
+                            ? (isRtl ? width * 0.1f : width * 0.9f)
+                            : (isRtl ? width * 0.9f : width * 0.1f);
+                    float targetY =
+                            Math.max(1f, mLauncher.getDeviceProfile().getInsets().top * 0.5f);
+                    mDualShadeOffsetX = targetX - ev.getX();
+                    mDualShadeOffsetY = targetY - ev.getY();
+                    mRemapForDualShade = true;
+                }
+            }
         }
         if (!mCanIntercept) {
             cleanupAfterGesture();
@@ -134,6 +167,28 @@ public class StatusBarTouchController implements TouchController {
 
     private void cleanupAfterGesture() {
         mEventDispatcher.clearConsumerAndCache();
+        mRemapForDualShade = false;
+        mDualShadeOffsetX = 0f;
+        mDualShadeOffsetY = 0f;
+    }
+
+    private boolean isDualShadeEnabled() {
+        boolean isLargeScreen = SystemProperties.getBoolean("ro.halcyon.device.large", false);
+        boolean isLowEnd = SystemProperties.getBoolean("ro.halcyon.device.lowend", false);
+        boolean enableSceneContainer = SystemProperties.getBoolean(
+                "persist.sys.scene_container",
+                SystemProperties.getBoolean("ro.config.scene_container",
+                        isLargeScreen && !isLowEnd));
+        boolean dualShadeAvailable = enableSceneContainer && SystemProperties.getBoolean(
+                "persist.sys.dual_shade",
+                SystemProperties.getBoolean("ro.config.dual_shade", enableSceneContainer));
+        if (!dualShadeAvailable) {
+            return false;
+        }
+        int defaultDualShade =
+                mLauncher.getResources().getConfiguration().smallestScreenWidthDp >= 600 ? 1 : 0;
+        return Settings.Secure.getInt(
+                mLauncher.getContentResolver(), "dual_shade", defaultDualShade) == 1;
     }
 
     private boolean canInterceptTouch(MotionEvent ev) {
